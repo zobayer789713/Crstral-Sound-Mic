@@ -163,11 +163,13 @@ class MainWindow(QMainWindow):
 
         self._suppress_ui_events = False
         self._force_quit = False
+        self._tray: Optional[VoiceTrayController] = None
         self._stage_controls: Dict[str, _SliderControl] = {}
         self._stage_toggles: Dict[str, QCheckBox] = {}
 
         self._build_ui()
         self._setup_tray()
+        self._reload_preset_list()
         self._refresh_devices(preserve_selection=True)
         self._sync_ui_from_config()
 
@@ -396,8 +398,6 @@ class MainWindow(QMainWindow):
         scroll.setWidget(stages_container)
         main_layout.addWidget(scroll, stretch=1)
 
-        self._reload_preset_list()
-
     def _make_stage_card(self, key: str, title: str, enabled: bool) -> tuple[QGroupBox, QVBoxLayout]:
         box = QGroupBox(title)
         box.setObjectName("StageCard")
@@ -565,7 +565,8 @@ class MainWindow(QMainWindow):
         idx = self._preset_combo.findText(self.settings.active_preset)
         if idx >= 0:
             self._preset_combo.setCurrentIndex(idx)
-        self._tray.update_presets(names, self.settings.active_preset)
+        if self._tray is not None:
+            self._tray.update_presets(names, self.settings.active_preset)
         self._suppress_ui_events = False
 
     def _refresh_devices(self, preserve_selection: bool = True) -> None:
@@ -675,7 +676,8 @@ class MainWindow(QMainWindow):
         self._power_btn.setProperty("bypassed", "true" if bypassed else "false")
         self._power_btn.style().unpolish(self._power_btn)
         self._power_btn.style().polish(self._power_btn)
-        self._tray.update_state(running, bypassed, self.settings.chain.compare_raw)
+        if self._tray is not None:
+            self._tray.update_state(running, bypassed, self.settings.chain.compare_raw)
 
     def _sync_ui_from_config(self) -> None:
         self._suppress_ui_events = True
@@ -915,12 +917,14 @@ class MainWindow(QMainWindow):
         if not self._force_quit and self.settings.minimize_to_tray:
             event.ignore()
             self.hide()
-            self._tray.notify(APP_TITLE, "Running in system tray. Double-click icon to reopen.")
+            if self._tray is not None:
+                self._tray.notify(APP_TITLE, "Running in system tray. Double-click icon to reopen.")
             return
 
         self._ui_timer.stop()
         self.engine.stop()
         save_settings(self.settings)
-        self._tray.hide()
+        if self._tray is not None:
+            self._tray.hide()
         event.accept()
         QApplication.quit()

@@ -26,6 +26,13 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("ORT_LOGGING_LEVEL", "3")
 
+# In PyInstaller console=False (windowed) mode on Windows, sys.stdout/sys.stderr
+# can be None, which breaks libraries like DeepFilterNet/loguru/torch on import/log.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 from audio_engine import AudioEngine, list_audio_devices, pick_default_devices
 from config import (
     APP_TITLE,
