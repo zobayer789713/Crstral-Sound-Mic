@@ -27,8 +27,10 @@ hiddenimports = [
     "PySide6.QtWidgets",
 ]
 
-# Collect DeepFilterNet, Torch, and RNNoise assets if installed in the build venv
-for pkg in ("df", "libdf", "pyrnnoise"):
+import os
+
+# Collect DeepFilterNet, Torch, soxr, and RNNoise assets if installed in the build venv
+for pkg in ("df", "libdf", "pyrnnoise", "soxr"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -37,10 +39,20 @@ for pkg in ("df", "libdf", "pyrnnoise"):
     except Exception:
         pass
 
-# Bundle local offline DeepFilterNet weights if present in ./models
+# Bundle local offline DeepFilterNet weights from ./models or Windows cache if present
 models_dir = Path("models")
 if models_dir.exists():
     datas.append((str(models_dir), "models"))
+else:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    for candidate in (
+        Path(local_app) / "DeepFilterNet" / "DeepFilterNet" / "Cache" / "DeepFilterNet3",
+        Path(local_app) / "DeepFilterNet" / "DeepFilterNet3",
+        Path.home() / ".cache" / "DeepFilterNet" / "DeepFilterNet3",
+    ):
+        if candidate.exists() and any(candidate.iterdir()):
+            datas.append((str(candidate), "models/DeepFilterNet3"))
+            break
 
 # Bundle local rnnoise.dll if placed in project root
 rnnoise_dll = Path("rnnoise.dll")

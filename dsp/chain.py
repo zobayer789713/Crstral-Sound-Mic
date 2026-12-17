@@ -133,6 +133,8 @@ class VoiceProcessingChain:
             denoiser_fallback_reason=self._denoiser_status.fallback_reason,
         )
         self._clip_hold_until = 0.0
+        self._last_fft_time = 0.0
+        self._warmup_blocks = 5
 
     def _build_log_bin_map(self) -> np.ndarray:
         freqs = np.fft.rfftfreq(self.FFT_SIZE, d=1.0 / self.sample_rate)
@@ -195,6 +197,8 @@ class VoiceProcessingChain:
             st.reset()
         self._spec_ring_in.fill(0.0)
         self._spec_ring_out.fill(0.0)
+        self._warmup_blocks = 5
+        self._clip_hold_until = 0.0
 
     def process_block(self, audio: np.ndarray) -> np.ndarray:
         """
@@ -306,7 +310,7 @@ class VoiceProcessingChain:
 
         return out_block[:, 0] if was_1d else out_block
 
-    def _compute_spectrum_db(self, ring: np.ndarray, new_samples: np.ndarray) -> np.ndarray:
+    def _push_ring(self, ring: np.ndarray, new_samples: np.ndarray) -> None:
         n = len(new_samples)
         if n >= self.FFT_SIZE:
             ring[:] = new_samples[-self.FFT_SIZE :]
@@ -314,6 +318,7 @@ class VoiceProcessingChain:
             ring[: self.FFT_SIZE - n] = ring[n:]
             ring[self.FFT_SIZE - n :] = new_samples
 
+    def _compute_spectrum_db(self, ring: np.ndarray) -> np.ndarray:
         mag = np.abs(np.fft.rfft(ring * self._hann)) / (self.FFT_SIZE * 0.5)
         db = 20.0 * np.log10(np.maximum(mag[self._log_bin_indices], 1e-5))
         return np.clip(db, -90.0, 0.0).astype(np.float32)
@@ -336,12 +341,23 @@ class VoiceProcessingChain:
         elapsed_ms: float,
     ) -> None:
         now = time.monotonic()
+        if self._warmup_blocks > 0:
+            self._warmup_blocks -= 1
+            clipped = False
         if clipped:
             self._clip_hold_until = now + 1.2
         clip_indicator = now < self._clip_hold_until
 
-        spec_in = self._compute_spectrum_db(self._spec_ring_in, raw_mono)
-        spec_out = self._compute_spectrum_db(self._spec_ring_out, out_mono)
+        self._push_ring(self._spec_ring_in, raw_mono)
+        self._push_ring(self._spec_ring_out, out_mono)
+
+        compute_fft = (now - self._last_fft_time) >= 0.030
+        spec_in = None
+        spec_out = None
+        if compute_fft:
+            self._last_fft_time = now
+            spec_in = self._compute_spectrum_db(self._spec_ring_in)
+            spec_out = self._compute_spectrum_db(self._spec_ring_out)
 
         with self._metrics_lock:
             self._metrics.input_peak_db = max(-70.0, lin_to_db(in_peak))
@@ -358,5 +374,6 @@ class VoiceProcessingChain:
             self._metrics.denoiser_engine = self._denoiser_status.active_engine
             self._metrics.denoiser_fallback_reason = self._denoiser_status.fallback_reason
             self._metrics.process_time_ms = elapsed_ms
-            self._metrics.spectrum_before_db = spec_in
-            self._metrics.spectrum_after_db = spec_out
+            if spec_in is not None and spec_out is not None:
+                self._metrics.spectrum_before_db = spec_in
+                self._metrics.spectrum_after_db = spec_out

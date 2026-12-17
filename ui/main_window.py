@@ -236,7 +236,7 @@ class MainWindow(QMainWindow):
         vb_lay = QHBoxLayout(self._vb_banner)
         vb_lay.setContentsMargins(0, 0, 0, 0)
         self._vb_lbl = QLabel(
-            "VB-Audio Virtual Cable ('CABLE Input') was not detected. Install VB-Cable to route audio to Zoom, Meet, Discord, or OBS."
+            "VB-Audio Virtual Cable ('CABLE Input' / 'Speakers (VB-Audio Virtual Cable)') was not detected. Install VB-Cable & click Refresh."
         )
         self._vb_lbl.setObjectName("WarningBanner")
         self._vb_help_btn = QPushButton("Install Guide")
@@ -454,7 +454,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(b2, 0, 1)
 
         # Stage 3: AI Noise Suppression + Dereverb + Click Suppression
-        b3, l3 = self._make_stage_card("denoiser", "3. AI Noise Suppression & Mic Cleanup", c.denoiser.enabled)
+        b3, l3 = self._make_stage_card("denoiser", "3. AI Noise Suppression && Mic Cleanup", c.denoiser.enabled)
         eng_row = QHBoxLayout()
         eng_lbl = QLabel("Engine:")
         eng_lbl.setStyleSheet("background: transparent;")
@@ -473,7 +473,7 @@ class MainWindow(QMainWindow):
         self._dereverb_chk.toggled.connect(lambda _v: self._on_chain_edited())
         l3.addWidget(self._dereverb_chk)
         self._add_slider(l3, "dereverb_strength", "Dereverb Amount", 0.0, 100.0, 1.0, "%", c.denoiser.dereverb_strength, decimals=0)
-        self._click_chk = QCheckBox("Keyboard & Mouse Click Suppression")
+        self._click_chk = QCheckBox("Keyboard && Mouse Click Suppression")
         self._click_chk.setChecked(c.denoiser.click_suppression_enabled)
         self._click_chk.toggled.connect(lambda _v: self._on_chain_edited())
         l3.addWidget(self._click_chk)
@@ -498,7 +498,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(b5, 2, 0)
 
         # Stage 6: Parametric EQ
-        b6, l6 = self._make_stage_card("eq", "6. Parametric EQ (Warmth & Clarity)", c.eq.enabled)
+        b6, l6 = self._make_stage_card("eq", "6. Parametric EQ (Warmth && Clarity)", c.eq.enabled)
         self._add_slider(l6, "eq_warmth", "Low Warmth (~130 Hz)", -4.0, 6.0, 0.5, "dB", c.eq.low_warmth_gain_db)
         self._add_slider(l6, "eq_mud", "Mud Cut (~250 Hz)", -8.0, 3.0, 0.5, "dB", c.eq.mud_gain_db)
         self._add_slider(l6, "eq_presence", "Presence Boost (~3.8 kHz)", -4.0, 7.0, 0.5, "dB", c.eq.presence_gain_db)

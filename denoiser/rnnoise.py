@@ -159,11 +159,16 @@ class RNNoiseDenoiser(BaseDenoiser):
     def _process_480(self, chunk_480: np.ndarray) -> np.ndarray:
         if self._backend_kind == "pyrnnoise":
             int16_audio = np.clip(chunk_480 * 32767.0, -32768, 32767).astype(np.int16)
-            # pyrnnoise.RNNoise.denoise_chunk yields (vad_probs, denoised_int16)
             denoised_chunks = []
-            for vad_prob, denoised in self._backend.denoise_chunk(int16_audio):
+            try:
+                it = self._backend.denoise_chunk(int16_audio)
+                results = list(it)
+            except Exception:
+                # pyrnnoise >=0.3 expects shape (channels, samples)
+                results = list(self._backend.denoise_chunk(int16_audio[np.newaxis, :]))
+            for vad_prob, denoised in results:
                 self._vad_prob = float(np.mean(vad_prob)) if np.ndim(vad_prob) else float(vad_prob)
-                denoised_chunks.append(denoised)
+                denoised_chunks.append(np.asarray(denoised).reshape(-1))
             if not denoised_chunks:
                 return chunk_480
             merged = np.concatenate(denoised_chunks).astype(np.float32) / 32767.0
