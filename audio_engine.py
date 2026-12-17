@@ -1,0 +1,777 @@
+"""
+Real-time low-latency audio engine using sounddevice (WASAPI shared/exclusive),
+lock-free SPSC ring buffers, automatic 44.1/48 kHz resampling, dedicated DSP worker thread,
+sidetone monitoring with feedback detection, and VB-Cable auto-detection.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy.signal import resample_poly
+
+try:
+    import sounddevice as sd
+except ImportError:
+    sd = None  # Handled gracefully for offline unit tests
+
+from config import (
+    FRAME_DURATION_MS,
+    FRAME_SIZE,
+    INTERNAL_SAMPLE_RATE,
+    AudioDeviceConfig,
+    VoiceChainConfig,
+)
+from dsp.chain import ChainMetrics, VoiceProcessingChain
+
+
+@dataclass
+class AudioDeviceInfo:
+    index: int
+    name: str
+    hostapi_name: str
+    max_input_channels: int
+    max_output_channels: int
+    default_samplerate: int
+    is_wasapi: bool
+    is_vb_cable_input: bool
+    is_vb_cable_output: bool
+
+
+@dataclass
+class EngineTelemetry:
+    running: bool = False
+    input_device: str = ""
+    output_device: str = ""
+    input_sr: int = INTERNAL_SAMPLE_RATE
+    output_sr: int = INTERNAL_SAMPLE_RATE
+    channels: int = 1
+    cpu_usage_pct: float = 0.0
+    latency_ms: float = 0.0
+    underruns: int = 0
+    overruns: int = 0
+    wasapi_exclusive: bool = False
+    sidetone_active: bool = False
+    feedback_warning: Optional[str] = None
+    last_error: Optional[str] = None
+    metrics: Optional[ChainMetrics] = None
+
+
+class LockFreeRingBuffer:
+    """
+    Single-Producer Single-Consumer (SPSC) lock-free ring buffer for 2D float32 audio (frames, channels).
+
+    PortAudio callbacks only read/write pre-allocated NumPy buffers and update integer indices,
+    avoiding mutex contention in the real-time OS audio thread.
+    """
+
+    def __init__(self, capacity_frames: int, channels: int = 1) -> None:
+        self.capacity = int(capacity_frames)
+        self.channels = int(channels)
+        self._buf = np.zeros((self.capacity, self.channels), dtype=np.float32)
+        self._write_idx = 0  # Monotonic frame counter
+        self._read_idx = 0   # Monotonic frame counter
+
+    def available_read(self) -> int:
+        return max(0, self._write_idx - self._read_idx)
+
+    def available_write(self) -> int:
+        return max(0, self.capacity - (self._write_idx - self._read_idx))
+
+    def clear(self) -> None:
+        self._read_idx = self._write_idx
+
+    def write(self, data: np.ndarray) -> int:
+        """Write frames (N, C). Drops oldest/excess if full and returns frames written."""
+        n = data.shape[0]
+        if n <= 0:
+            return 0
+        avail = self.available_write()
+        if n > avail:
+            # Advance read pointer only on overflow? Better for SPSC safety: clip write to avail
+            n = avail
+        if n <= 0:
+            return 0
+
+        w_pos = self._write_idx % self.capacity
+        first = min(n, self.capacity - w_pos)
+        self._buf[w_pos : w_pos + first, :] = data[:first, :]
+        rem = n - first
+        if rem > 0:
+            self._buf[0:rem, :] = data[first : first + rem, :]
+
+        # Store release semantics in CPython (single int rebind)
+        self._write_idx += n
+        return n
+
+    def read(self, frames: int, out: Optional[np.ndarray] = None) -> Tuple[np.ndarray, int]:
+        """Read up to `frames` into `out` (or a new array). Returns (array, count_read)."""
+        if out is None:
+            out = np.zeros((frames, self.channels), dtype=np.float32)
+        avail = self.available_read()
+        to_read = min(frames, avail)
+        if to_read <= 0:
+            return out, 0
+
+        r_pos = self._read_idx % self.capacity
+        first = min(to_read, self.capacity - r_pos)
+        out[:first, :] = self._buf[r_pos : r_pos + first, :]
+        rem = to_read - first
+        if rem > 0:
+            out[first:to_read, :] = self._buf[0:rem, :]
+
+        self._read_idx += to_read
+        return out, to_read
+
+
+def _resample_block(block: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Fast polyphase resampling between e.g. 44100 Hz and 48000 Hz."""
+    if src_sr == dst_sr or len(block) == 0:
+        return block
+    g = math.gcd(int(src_sr), int(dst_sr))
+    up = int(dst_sr) // g
+    down = int(src_sr) // g
+    # resample_poly along axis=0 preserves (N, C)
+    resampled = resample_poly(block, up, down, axis=0)
+    return resampled.astype(np.float32, copy=False)
+
+
+def list_audio_devices() -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo], bool]:
+    """
+    Query available input and output audio devices.
+    Prefers Windows WASAPI host API when available, falling back to all host APIs.
+    Returns (input_devices, output_devices, vb_cable_detected).
+    """
+    if sd is None:
+        return [], [], False
+
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return [], [], False
+
+    wasapi_indices = {
+        idx
+        for idx, api in enumerate(hostapis)
+        if "wasapi" in str(api.get("name", "")).lower()
+    }
+
+    inputs: List[AudioDeviceInfo] = []
+    outputs: List[AudioDeviceInfo] = []
+    vb_cable_detected = False
+
+    for idx, dev in enumerate(devices):
+        host_idx = int(dev.get("hostapi", -1))
+        host_name = str(hostapis[host_idx].get("name", "")) if 0 <= host_idx < len(hostapis) else ""
+        is_wasapi = host_idx in wasapi_indices
+
+        # On Windows, filter to WASAPI devices when WASAPI exists to eliminate duplicate MME/WDM-KS entries
+        if wasapi_indices and not is_wasapi:
+            continue
+
+        name = str(dev.get("name", f"Device {idx}"))
+        lower_name = name.lower()
+        is_vb_in = ("cable input" in lower_name) or ("vb-audio" in lower_name and dev.get("max_output_channels", 0) > 0)
+        is_vb_out = ("cable output" in lower_name) or ("vb-audio" in lower_name and dev.get("max_input_channels", 0) > 0)
+
+        if is_vb_in:
+            vb_cable_detected = True
+
+        info = AudioDeviceInfo(
+            index=idx,
+            name=name,
+            hostapi_name=host_name,
+            max_input_channels=int(dev.get("max_input_channels", 0)),
+            max_output_channels=int(dev.get("max_output_channels", 0)),
+            default_samplerate=int(round(float(dev.get("default_samplerate", 48000)))),
+            is_wasapi=is_wasapi,
+            is_vb_cable_input=is_vb_in,
+            is_vb_cable_output=is_vb_out,
+        )
+
+        # Exclude virtual cable's loopback output from suggested default mics, though keep it selectable
+        if info.max_input_channels > 0:
+            inputs.append(info)
+        if info.max_output_channels > 0:
+            outputs.append(info)
+
+    return inputs, outputs, vb_cable_detected
+
+
+def pick_default_devices(
+    inputs: List[AudioDeviceInfo],
+    outputs: List[AudioDeviceInfo],
+    saved_in: Optional[str] = None,
+    saved_out: Optional[str] = None,
+) -> Tuple[Optional[AudioDeviceInfo], Optional[AudioDeviceInfo]]:
+    """Select saved devices if present, else smart defaults (External Mic -> CABLE Input)."""
+    chosen_in: Optional[AudioDeviceInfo] = None
+    chosen_out: Optional[AudioDeviceInfo] = None
+
+    if saved_in:
+        for d in inputs:
+            if d.name == saved_in:
+                chosen_in = d
+                break
+    if chosen_in is None and inputs:
+        # Prefer external USB/XLR/Audio Interface/Headset mics over internal array or VB-Cable
+        non_virtual = [d for d in inputs if not d.is_vb_cable_output]
+        external_kw = ("usb", "yeti", "rode", "shure", "focusrite", "scarlett", "behringer", "steinberg", "motu", "elgato", "wave", "quadcast", "fifine", "samson", "audio-technica", "headset", "xlr", "condenser")
+        for d in non_virtual:
+            if any(k in d.name.lower() for k in external_kw):
+                chosen_in = d
+                break
+        if chosen_in is None:
+            chosen_in = non_virtual[0] if non_virtual else inputs[0]
+
+    if saved_out:
+        for d in outputs:
+            if d.name == saved_out:
+                chosen_out = d
+                break
+    if chosen_out is None and outputs:
+        for d in outputs:
+            if d.is_vb_cable_input:
+                chosen_out = d
+                break
+        if chosen_out is None:
+            chosen_out = outputs[0]
+
+    return chosen_in, chosen_out
+
+
+class AudioEngine:
+    """
+    Manages real-time WASAPI capture, lock-free buffering, 48 kHz DSP worker thread,
+    virtual-mic playback, and optional low-latency sidetone monitoring.
+    """
+
+    def __init__(self, chain: VoiceProcessingChain) -> None:
+        self.chain = chain
+        self._device_cfg = AudioDeviceConfig()
+        self._running = False
+        self._stop_event = threading.Event()
+        self._worker_thread: Optional[threading.Thread] = None
+
+        self._in_stream = None
+        self._out_stream = None
+        self._mon_stream = None
+
+        self._in_ring: Optional[LockFreeRingBuffer] = None
+        self._out_ring: Optional[LockFreeRingBuffer] = None
+        self._mon_ring: Optional[LockFreeRingBuffer] = None
+
+        self._in_sr = INTERNAL_SAMPLE_RATE
+        self._out_sr = INTERNAL_SAMPLE_RATE
+        self._mon_sr = INTERNAL_SAMPLE_RATE
+        self._channels = 1
+
+        # Telemetry
+        self._telemetry_lock = threading.Lock()
+        self._telemetry = EngineTelemetry()
+        self._underruns = 0
+        self._overruns = 0
+        self._cpu_ema = 0.0
+        self._input_latency_ms = 0.0
+        self._output_latency_ms = 0.0
+
+        # Calibration tap (raw 48 kHz mono samples)
+        self._cal_lock = threading.Lock()
+        self._cal_active = False
+        self._cal_samples: List[np.ndarray] = []
+
+        # Feedback warning detector when sidetone is enabled
+        self._feedback_score = 0
+        self._feedback_warning: Optional[str] = None
+        self._status_callback: Optional[Callable[[EngineTelemetry], None]] = None
+
+    def set_status_callback(self, cb: Optional[Callable[[EngineTelemetry], None]]) -> None:
+        self._status_callback = cb
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_calibration_capture(self) -> None:
+        with self._cal_lock:
+            self._cal_samples = []
+            self._cal_active = True
+
+    def stop_calibration_capture(self) -> np.ndarray:
+        with self._cal_lock:
+            self._cal_active = False
+            if not self._cal_samples:
+                return np.zeros(0, dtype=np.float32)
+            data = np.concatenate(self._cal_samples)
+            self._cal_samples = []
+            return data
+
+    def update_device_settings(self, cfg: AudioDeviceConfig) -> None:
+        """Live-update non-structural settings like sidetone volume / enablement."""
+        self._device_cfg.sidetone_enabled = cfg.sidetone_enabled
+        self._device_cfg.sidetone_volume = float(np.clip(cfg.sidetone_volume, 0.0, 1.0))
+        if not cfg.sidetone_enabled:
+            self._feedback_score = 0
+            self._feedback_warning = None
+
+    def _find_device_by_name(self, name: Optional[str], is_input: bool) -> Optional[AudioDeviceInfo]:
+        inputs, outputs, _ = list_audio_devices()
+        pool = inputs if is_input else outputs
+        if name:
+            for d in pool:
+                if d.name == name:
+                    return d
+        in_def, out_def = pick_default_devices(inputs, outputs)
+        return in_def if is_input else out_def
+
+    def _choose_stream_sr(self, dev: AudioDeviceInfo, is_input: bool, exclusive: bool) -> int:
+        assert sd is not None
+        candidates = [INTERNAL_SAMPLE_RATE, dev.default_samplerate, 44100, 96000]
+        seen = set()
+        ordered = []
+        for sr in candidates:
+            if sr and sr not in seen:
+                seen.add(sr)
+                ordered.append(sr)
+
+        ch = 1 if (is_input and not self._device_cfg.prefer_stereo_if_available) else min(2, dev.max_input_channels if is_input else dev.max_output_channels)
+        ch = max(1, ch)
+        extra = None
+        if exclusive and dev.is_wasapi and hasattr(sd, "WasapiSettings"):
+            extra = sd.WasapiSettings(exclusive=True)
+
+        for sr in ordered:
+            try:
+                if is_input:
+                    sd.check_input_settings(device=dev.index, channels=ch, samplerate=sr, dtype="float32", extra_settings=extra)
+                else:
+                    sd.check_output_settings(device=dev.index, channels=ch, samplerate=sr, dtype="float32", extra_settings=extra)
+                return sr
+            except Exception:
+                continue
+        return dev.default_samplerate or INTERNAL_SAMPLE_RATE
+
+    def start(self, dev_cfg: AudioDeviceConfig) -> Tuple[bool, Optional[str]]:
+        """Start capture, DSP worker thread, virtual mic output, and optional sidetone."""
+        if sd is None:
+            err = "sounddevice is not installed. Run: pip install -r requirements.txt"
+            self._set_error(err)
+            return False, err
+
+        self.stop()
+        self._device_cfg = dev_cfg
+
+        in_dev = self._find_device_by_name(dev_cfg.input_device_name, is_input=True)
+        out_dev = self._find_device_by_name(dev_cfg.output_device_name, is_input=False)
+        if in_dev is None or out_dev is None:
+            err = "No input or output audio device available."
+            self._set_error(err)
+            return False, err
+
+        if in_dev.is_vb_cable_output and out_dev.is_vb_cable_input:
+            err = "Input and Output cannot both be VB-Cable (would create an audio feedback loop)."
+            self._set_error(err)
+            return False, err
+
+        channels = 2 if (dev_cfg.prefer_stereo_if_available and in_dev.max_input_channels >= 2) else 1
+        self._channels = channels
+        self.chain.set_channels(channels)
+        self.chain.reset()
+
+        warning_msg: Optional[str] = None
+        exclusive = bool(dev_cfg.wasapi_exclusive)
+
+        in_sr = self._choose_stream_sr(in_dev, is_input=True, exclusive=exclusive)
+        out_sr = self._choose_stream_sr(out_dev, is_input=False, exclusive=exclusive)
+        self._in_sr = in_sr
+        self._out_sr = out_sr
+
+        # Pre-allocate lock-free ring buffers (~240 ms capacity prevents overflow during OS jitter)
+        in_cap = int(in_sr * 0.25)
+        out_cap = int(out_sr * 0.25)
+        self._in_ring = LockFreeRingBuffer(in_cap, channels)
+        self._out_ring = LockFreeRingBuffer(out_cap, channels)
+
+        in_block = max(64, int(round(in_sr * (dev_cfg.block_size_ms / 1000.0))))
+        out_block = max(64, int(round(out_sr * (dev_cfg.block_size_ms / 1000.0))))
+
+        def _make_extra(is_wasapi: bool, use_excl: bool):
+            if use_excl and is_wasapi and hasattr(sd, "WasapiSettings"):
+                return sd.WasapiSettings(exclusive=True)
+            return None
+
+        # Open input & output streams (gracefully fall back to shared mode if exclusive fails)
+        try:
+            self._in_stream, self._out_stream = self._open_streams(
+                in_dev, out_dev, in_sr, out_sr, in_block, out_block, channels,
+                _make_extra(in_dev.is_wasapi, exclusive),
+                _make_extra(out_dev.is_wasapi, exclusive),
+            )
+        except Exception as exc:
+            if exclusive:
+                exclusive = False
+                warning_msg = f"WASAPI exclusive mode unavailable ({exc}); switched to shared mode."
+                in_sr = self._choose_stream_sr(in_dev, is_input=True, exclusive=False)
+                out_sr = self._choose_stream_sr(out_dev, is_input=False, exclusive=False)
+                self._in_sr = in_sr
+                self._out_sr = out_sr
+                try:
+                    self._in_stream, self._out_stream = self._open_streams(
+                        in_dev, out_dev, in_sr, out_sr,
+                        max(64, int(round(in_sr * 0.01))),
+                        max(64, int(round(out_sr * 0.01))),
+                        channels, None, None,
+                    )
+                except Exception as exc2:
+                    err = f"Failed to open audio streams: {exc2}"
+                    self._set_error(err)
+                    return False, err
+            else:
+                err = f"Failed to open audio streams: {exc}"
+                self._set_error(err)
+                return False, err
+
+        # Optional sidetone monitoring stream (always shared mode so Windows mixer isn't blocked)
+        if dev_cfg.sidetone_enabled:
+            self._start_sidetone_stream(dev_cfg.monitor_device_name, out_dev, channels)
+
+        self._underruns = 0
+        self._overruns = 0
+        self._cpu_ema = 0.0
+        self._feedback_score = 0
+        self._feedback_warning = self._check_sidetone_risk(dev_cfg, out_dev)
+
+        self._input_latency_ms = float(getattr(self._in_stream, "latency", 0.01)) * 1000.0
+        self._output_latency_ms = float(getattr(self._out_stream, "latency", 0.01)) * 1000.0
+
+        self._stop_event.clear()
+        self._running = True
+        self._worker_thread = threading.Thread(
+            target=self._dsp_worker_loop,
+            name="CrystalClearVoice-DSP",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+        try:
+            self._in_stream.start()
+            self._out_stream.start()
+            if self._mon_stream is not None:
+                self._mon_stream.start()
+        except Exception as exc:
+            self.stop()
+            err = f"Audio stream failed to start (device may be unplugged or in use): {exc}"
+            self._set_error(err)
+            return False, err
+
+        with self._telemetry_lock:
+            self._telemetry = EngineTelemetry(
+                running=True,
+                input_device=in_dev.name,
+                output_device=out_dev.name,
+                input_sr=in_sr,
+                output_sr=out_sr,
+                channels=channels,
+                wasapi_exclusive=exclusive,
+                sidetone_active=dev_cfg.sidetone_enabled and self._mon_stream is not None,
+                feedback_warning=self._feedback_warning,
+                last_error=warning_msg,
+            )
+        return True, warning_msg
+
+    def _open_streams(
+        self,
+        in_dev: AudioDeviceInfo,
+        out_dev: AudioDeviceInfo,
+        in_sr: int,
+        out_sr: int,
+        in_block: int,
+        out_block: int,
+        channels: int,
+        in_extra,
+        out_extra,
+    ):
+        assert sd is not None
+        out_ch = min(channels, out_dev.max_output_channels)
+        # Note: if out_dev is stereo-only and we are mono, sounddevice or callback duplicates mono to stereo
+        stream_out_ch = 2 if (out_dev.max_output_channels >= 2 and channels == 1) else out_ch
+
+        def input_callback(indata: np.ndarray, frames: int, time_info, status) -> None:
+            if status:
+                if getattr(status, "input_overflow", False):
+                    self._overruns += 1
+            if self._in_ring is not None:
+                # indata shape (frames, channels)
+                written = self._in_ring.write(indata[:, :channels])
+                if written < frames:
+                    self._overruns += 1
+
+        def output_callback(outdata: np.ndarray, frames: int, time_info, status) -> None:
+            if status:
+                if getattr(status, "output_underflow", False):
+                    self._underruns += 1
+            if self._out_ring is None:
+                outdata.fill(0.0)
+                return
+            buf, read_n = self._out_ring.read(frames)
+            if read_n < frames:
+                self._underruns += 1
+                buf[read_n:, :] = 0.0
+            if stream_out_ch == channels:
+                outdata[:] = buf
+            elif stream_out_ch == 2 and channels == 1:
+                outdata[:, 0] = buf[:, 0]
+                outdata[:, 1] = buf[:, 0]
+            else:
+                outdata[:, :channels] = buf
+
+        in_stream = sd.InputStream(
+            device=in_dev.index,
+            channels=channels,
+            samplerate=in_sr,
+            blocksize=in_block,
+            dtype="float32",
+            latency="low",
+            callback=input_callback,
+            extra_settings=in_extra,
+        )
+        out_stream = sd.OutputStream(
+            device=out_dev.index,
+            channels=stream_out_ch,
+            samplerate=out_sr,
+            blocksize=out_block,
+            dtype="float32",
+            latency="low",
+            callback=output_callback,
+            extra_settings=out_extra,
+        )
+        return in_stream, out_stream
+
+    def _start_sidetone_stream(self, monitor_name: Optional[str], primary_out: AudioDeviceInfo, channels: int) -> None:
+        assert sd is not None
+        _, outputs, _ = list_audio_devices()
+        mon_dev: Optional[AudioDeviceInfo] = None
+        if monitor_name:
+            for d in outputs:
+                if d.name == monitor_name:
+                    mon_dev = d
+                    break
+        if mon_dev is None:
+            # Pick a real non-VB-Cable playback device (headphones)
+            for d in outputs:
+                if not d.is_vb_cable_input and d.index != primary_out.index:
+                    mon_dev = d
+                    break
+        if mon_dev is None:
+            return
+
+        self._mon_sr = mon_dev.default_samplerate or INTERNAL_SAMPLE_RATE
+        self._mon_ring = LockFreeRingBuffer(int(self._mon_sr * 0.25), channels)
+        mon_ch = 2 if (mon_dev.max_output_channels >= 2 and channels == 1) else min(channels, mon_dev.max_output_channels)
+        mon_block = max(64, int(round(self._mon_sr * 0.01)))
+
+        def mon_callback(outdata: np.ndarray, frames: int, time_info, status) -> None:
+            if not self._device_cfg.sidetone_enabled or self._mon_ring is None:
+                outdata.fill(0.0)
+                return
+            buf, read_n = self._mon_ring.read(frames)
+            if read_n < frames:
+                buf[read_n:, :] = 0.0
+            vol = self._device_cfg.sidetone_volume
+            if vol != 1.0:
+                buf *= vol
+            if mon_ch == channels:
+                outdata[:] = buf
+            elif mon_ch == 2 and channels == 1:
+                outdata[:, 0] = buf[:, 0]
+                outdata[:, 1] = buf[:, 0]
+
+        try:
+            self._mon_stream = sd.OutputStream(
+                device=mon_dev.index,
+                channels=mon_ch,
+                samplerate=self._mon_sr,
+                blocksize=mon_block,
+                dtype="float32",
+                latency="low",
+                callback=mon_callback,
+            )
+        except Exception:
+            self._mon_stream = None
+            self._mon_ring = None
+
+    def _check_sidetone_risk(self, dev_cfg: AudioDeviceConfig, primary_out: AudioDeviceInfo) -> Optional[str]:
+        if not dev_cfg.sidetone_enabled:
+            return None
+        mon_name = (dev_cfg.monitor_device_name or "").lower()
+        if any(k in mon_name for k in ("speaker", "realtek", "hdmi", "display", "monitor")):
+            return "Acoustic feedback risk: Sidetone monitor looks like speakers. Use headphones to avoid echo/howling!"
+        if dev_cfg.sidetone_volume > 0.75:
+            return "High sidetone volume (>75%) may cause mic bleed or echo if using open-back headphones."
+        return None
+
+    def _dsp_worker_loop(self) -> None:
+        """
+        Dedicated processing thread: pulls 10 ms blocks from lock-free input ring,
+        resamples to 48 kHz if needed, runs 9-stage DSP chain, resamples to output SR,
+        and pushes into output & sidetone rings.
+        """
+        in_chunk_size = max(32, int(round(self._in_sr * (FRAME_DURATION_MS / 1000.0))))
+        read_buf = np.zeros((in_chunk_size, self._channels), dtype=np.float32)
+
+        # Pre-seed a tiny 1-frame jitter cushion (10 ms) in output ring to avoid initial underruns
+        if self._out_ring is not None:
+            seed = np.zeros((max(32, int(round(self._out_sr * 0.01))), self._channels), dtype=np.float32)
+            self._out_ring.write(seed)
+
+        while not self._stop_event.is_set():
+            try:
+                if self._in_ring is None:
+                    break
+
+                if self._in_ring.available_read() < in_chunk_size:
+                    time.sleep(0.0015)
+                    continue
+
+                raw_in, count = self._in_ring.read(in_chunk_size, read_buf)
+                if count < in_chunk_size:
+                    continue
+
+                t0 = time.perf_counter()
+
+                # Resample input -> 48 kHz internal rate if device is 44.1 / 96 kHz
+                work = _resample_block(raw_in, self._in_sr, INTERNAL_SAMPLE_RATE)
+
+                # Feed calibration tap if wizard is recording
+                if self._cal_active:
+                    mono_cal = np.mean(work, axis=1, dtype=np.float32) if work.shape[1] > 1 else work[:, 0].copy()
+                    with self._cal_lock:
+                        if self._cal_active:
+                            self._cal_samples.append(mono_cal)
+
+                # Run 9-stage voice chain at 48 kHz
+                if self._channels == 1:
+                    proc_1d = self.chain.process_block(work[:, 0])
+                    proc = proc_1d[:, np.newaxis]
+                else:
+                    proc = self.chain.process_block(work)
+
+                # Resample 48 kHz -> output virtual mic rate
+                out_block = _resample_block(proc, INTERNAL_SAMPLE_RATE, self._out_sr)
+                if self._out_ring is not None:
+                    self._out_ring.write(out_block)
+
+                # Sidetone monitoring push + oscillation/feedback spike check
+                if self._device_cfg.sidetone_enabled and self._mon_ring is not None:
+                    mon_block = _resample_block(proc, INTERNAL_SAMPLE_RATE, self._mon_sr)
+                    self._mon_ring.write(mon_block)
+
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                cpu_pct = (elapsed_ms / FRAME_DURATION_MS) * 100.0
+                self._cpu_ema = 0.85 * self._cpu_ema + 0.15 * cpu_pct
+
+                metrics = self.chain.get_metrics()
+
+                # Dynamic feedback howl detector when sidetone is active
+                fb_warn = self._feedback_warning
+                if self._device_cfg.sidetone_enabled:
+                    if metrics.input_peak_db > -2.0 and metrics.output_peak_db > -3.0:
+                        self._feedback_score = min(30, self._feedback_score + 2)
+                    else:
+                        self._feedback_score = max(0, self._feedback_score - 1)
+                    if self._feedback_score >= 12:
+                        fb_warn = "Sustained loud loop detected! Lower sidetone volume or use closed-back headphones."
+
+                # Compute total pipeline latency (hardware in + 10ms DSP frame + ring buffer + hardware out)
+                ring_ms = (
+                    ((self._in_ring.available_read() / self._in_sr) * 1000.0)
+                    + ((self._out_ring.available_read() / self._out_sr) * 1000.0 if self._out_ring else 0.0)
+                )
+                total_lat = self._input_latency_ms + FRAME_DURATION_MS + min(ring_ms, 20.0) + self._output_latency_ms
+
+                # Check stream health (unplugged device detection)
+                stream_err = None
+                if self._in_stream is not None and not self._in_stream.active:
+                    stream_err = "Input microphone disconnected or stream stopped."
+                elif self._out_stream is not None and not self._out_stream.active:
+                    stream_err = "Output audio device disconnected or stream stopped."
+
+                with self._telemetry_lock:
+                    self._telemetry.cpu_usage_pct = self._cpu_ema
+                    self._telemetry.latency_ms = total_lat
+                    self._telemetry.underruns = self._underruns
+                    self._telemetry.overruns = self._overruns
+                    self._telemetry.feedback_warning = fb_warn
+                    self._telemetry.metrics = metrics
+                    if stream_err:
+                        self._telemetry.last_error = stream_err
+
+                if stream_err:
+                    self._running = False
+                    break
+
+            except Exception as exc:
+                self._set_error(f"Audio processing error: {exc}")
+                self._running = False
+                break
+
+        if self._status_callback is not None:
+            self._status_callback(self.get_telemetry())
+
+    def _set_error(self, msg: str) -> None:
+        with self._telemetry_lock:
+            self._telemetry.last_error = msg
+            self._telemetry.running = False
+
+    def get_telemetry(self) -> EngineTelemetry:
+        with self._telemetry_lock:
+            t = EngineTelemetry(
+                running=self._running,
+                input_device=self._telemetry.input_device,
+                output_device=self._telemetry.output_device,
+                input_sr=self._telemetry.input_sr,
+                output_sr=self._telemetry.output_sr,
+                channels=self._telemetry.channels,
+                cpu_usage_pct=self._telemetry.cpu_usage_pct,
+                latency_ms=self._telemetry.latency_ms,
+                underruns=self._telemetry.underruns,
+                overruns=self._telemetry.overruns,
+                wasapi_exclusive=self._telemetry.wasapi_exclusive,
+                sidetone_active=self._telemetry.sidetone_active,
+                feedback_warning=self._telemetry.feedback_warning,
+                last_error=self._telemetry.last_error,
+                metrics=self.chain.get_metrics(),
+            )
+            return t
+
+    def stop(self) -> None:
+        self._running = False
+        self._stop_event.set()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=1.5)
+        self._worker_thread = None
+
+        for stream in (self._in_stream, self._out_stream, self._mon_stream):
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+        self._in_stream = None
+        self._out_stream = None
+        self._mon_stream = None
+        with self._telemetry_lock:
+            self._telemetry.running = False

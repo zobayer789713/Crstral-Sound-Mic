@@ -1,0 +1,6 @@
+{
+  "name": "Crystal Clear Voice",
+  "description": "Real-time, fully offline Windows voice denoising and broadcast DSP studio for external microphones.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

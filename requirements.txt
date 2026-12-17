@@ -1,0 +1,27 @@
+# Crystal Clear Voice — Offline Windows Voice Processing Dependencies
+# Python 3.10+ required (64-bit recommended for PyTorch / DeepFilterNet)
+
+# Core Audio I/O & Numerical DSP
+numpy>=1.24.0,<2.2.0
+scipy>=1.11.0
+sounddevice>=0.4.6
+
+# GUI Framework (Modern Dark Theme)
+PySide6>=6.6.0
+
+# AI Noise Suppression — Preferred Engine (DeepFilterNet)
+# Requires PyTorch CPU wheels (completely offline once installed).
+# On Windows without GPU, install CPU torch first if needed:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+torch>=2.1.0
+torchaudio>=2.1.0
+deepfilternet>=0.5.6
+
+# Optional Lightweight Fallback Denoiser (RNNoise Python binding)
+# If installation fails on a specific Python version without C++ build tools,
+# the app automatically falls back to its built-in DSP spectral suppressor
+# or loads a local rnnoise.dll if placed next to the executable.
+pyrnnoise>=0.3.0; platform_system == "Windows"
+
+# Packaging (Single-file .exe)
+pyinstaller>=6.3.0
