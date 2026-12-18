@@ -330,9 +330,9 @@ def build_full_preset(name: str) -> VoiceChainConfig:
     elif name == "Budget Mic Fix":
         cfg.highpass.cutoff_hz = 90.0
         cfg.denoiser.strength = 92.0
-        cfg.denoiser.dereverb_enabled = True
-        cfg.denoiser.dereverb_strength = 40.0
-        cfg.gate.threshold_db = -42.0
+        cfg.denoiser.dereverb_enabled = False
+        cfg.denoiser.dereverb_strength = 25.0
+        cfg.gate.threshold_db = -36.0
         cfg.deesser.threshold_db = -28.0
         cfg.deesser.max_reduction_db = 7.0
         cfg.compressor.ratio = 3.2

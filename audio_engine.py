@@ -723,6 +723,9 @@ class AudioEngine:
                 mon_dev = candidates[0]
         if mon_dev is None:
             return
+        if mon_dev.index == primary_out.index:
+            # Same physical output device for both primary output and monitor creates delayed double-voice echo
+            return
 
         self._mon_sr = mon_dev.default_samplerate or INTERNAL_SAMPLE_RATE
         self._mon_ring = LockFreeRingBuffer(int(self._mon_sr * 0.25), channels)

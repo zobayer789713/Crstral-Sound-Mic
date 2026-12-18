@@ -195,7 +195,10 @@ def create_denoiser(
     for candidate in order:
         try:
             if candidate == "deepfilternet":
-                inst: BaseDenoiser = DeepFilterNetDenoiser(sample_rate=sample_rate)
+                inst: BaseDenoiser = DeepFilterNetDenoiser(
+                    sample_rate=sample_rate,
+                    allow_realtime_fallback=(pref == "auto"),
+                )
             elif candidate == "rnnoise":
                 inst = RNNoiseDenoiser(sample_rate=sample_rate)
             else:

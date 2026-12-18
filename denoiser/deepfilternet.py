@@ -62,18 +62,28 @@ class DeepFilterNetDenoiser(BaseDenoiser):
 
     name = "deepfilternet"
 
-    def __init__(self, sample_rate: int = 48000, atten_lim_db: Optional[float] = None) -> None:
+    def __init__(
+        self,
+        sample_rate: int = 48000,
+        atten_lim_db: Optional[float] = None,
+        allow_realtime_fallback: bool = True,
+    ) -> None:
         if sample_rate != 48000:
             raise ValueError("DeepFilterNet requires 48000 Hz internal sample rate.")
         self.sample_rate = sample_rate
         self.atten_lim_db = atten_lim_db
+        self.allow_realtime_fallback = allow_realtime_fallback
         self._model: Any = None
         self._df_state: Any = None
         self._torch: Any = None
         self._enhance_fn: Any = None
+        self._df_features_fn: Any = None
+        self._as_complex_fn: Any = None
+        self._nb_df: int = 96
         self._hop_size: int = 480
         self._fft_size: int = 960
-        self._context_len: int = 2400
+        self._use_streaming_hop: bool = False
+        self._context_len: int = 1440
         self._ring = np.zeros(self._context_len, dtype=np.float32)
 
     def load(self) -> None:
@@ -82,16 +92,18 @@ class DeepFilterNetDenoiser(BaseDenoiser):
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
         try:
+            import time
             import torch
-            from df.enhance import enhance, init_df
+            from df.enhance import df_features, enhance, init_df
+            from df.utils import as_complex
         except ImportError as exc:
             raise RuntimeError(
                 "deepfilternet / torch packages are not installed."
             ) from exc
 
-        # Keep CPU thread usage deterministic for low-latency real-time audio
+        # Single thread avoids OpenMP barrier overhead on tiny batch-1 real-time GRUs
         try:
-            torch.set_num_threads(min(2, os.cpu_count() or 1))
+            torch.set_num_threads(1)
         except Exception:
             pass
 
@@ -113,21 +125,59 @@ class DeepFilterNetDenoiser(BaseDenoiser):
         self._model = model
         self._df_state = df_state
         self._enhance_fn = enhance
+        self._df_features_fn = df_features
+        self._as_complex_fn = as_complex
+        self._nb_df = int(getattr(model, "nb_df", 96))
         self._hop_size = int(getattr(df_state, "hop_size", lambda: 480)())
         self._fft_size = int(getattr(df_state, "fft_size", lambda: 960)())
-        # Keep 50 ms (5 hops) causal rolling context so enhance(..., pad=True) has rich GRU
-        # temporal context and never triggers narrow() negative-length errors on 10 ms frames.
-        self._context_len = max(self._fft_size * 2, self._hop_size * 5)
+        self._context_len = max(self._fft_size, self._hop_size * 3)
         self._ring = np.zeros(self._context_len, dtype=np.float32)
 
-        # Warm up JIT / PyTorch kernels outside the real-time audio callback thread
-        self._run_df(self._ring)
+        # Prefer true 1-hop (10 ms) stateful streaming (avoids 5x-7x redundant compute).
+        test_hop = np.zeros(self._hop_size, dtype=np.float32)
+        self._use_streaming_hop = False
+        try:
+            self.reset()
+            out_test = self._run_df_streaming_hop(test_hop)
+            if len(out_test) == self._hop_size:
+                self._use_streaming_hop = True
+        except Exception:
+            self._use_streaming_hop = False
+
+        if not self._use_streaming_hop:
+            self.reset()
+            self._run_df_rolling(self._ring)
+
+        # Benchmark real-time feasibility after JIT/kernel warmup (8 frames)
+        bench_fn = (
+            (lambda: self._run_df_streaming_hop(test_hop))
+            if self._use_streaming_hop
+            else (lambda: self._run_df_rolling(self._ring))
+        )
+        for _ in range(2):
+            bench_fn()
+        t0 = time.perf_counter()
+        n_bench = 8
+        for _ in range(n_bench):
+            bench_fn()
+        avg_ms = ((time.perf_counter() - t0) * 1000.0) / n_bench
         self.reset()
+
+        if self.allow_realtime_fallback and avg_ms > 6.5:
+            raise RuntimeError(
+                f"DeepFilterNet takes {avg_ms:.1f} ms/frame on this CPU (>6.5 ms real-time budget); "
+                "using lightweight RNNoise instead to keep XRuns at 0."
+            )
 
     def reset(self) -> None:
         if self._df_state is not None and hasattr(self._df_state, "reset"):
             try:
                 self._df_state.reset()
+            except Exception:
+                pass
+        if self._model is not None and hasattr(self._model, "reset_h0"):
+            try:
+                self._model.reset_h0(batch_size=1, device="cpu")
             except Exception:
                 pass
         self._ring = np.zeros(self._context_len, dtype=np.float32)
@@ -143,20 +193,42 @@ class DeepFilterNetDenoiser(BaseDenoiser):
         in_f = np.asarray(frame, dtype=np.float32)
         n = len(in_f)
 
-        if n >= self._context_len:
-            denoised = self._run_df(in_f)
+        if self._use_streaming_hop and n == self._hop_size:
+            denoised = self._run_df_streaming_hop(in_f)
+        elif n >= self._context_len:
+            denoised = self._run_df_rolling(in_f)
             self._ring[:] = in_f[-self._context_len :]
         else:
             self._ring[: -n] = self._ring[n:]
             self._ring[-n:] = in_f
-            denoised_ctx = self._run_df(self._ring)
-            denoised = denoised_ctx[-n:]
+            denoised = self._run_df_rolling(self._ring)[-n:]
 
         if wet < 0.999:
             return ((1.0 - wet) * in_f + wet * denoised).astype(np.float32, copy=False)
         return denoised
 
-    def _run_df(self, samples: np.ndarray) -> np.ndarray:
+    def _run_df_streaming_hop(self, hop: np.ndarray) -> np.ndarray:
+        torch = self._torch
+        buf = np.ascontiguousarray(hop, dtype=np.float32)
+        audio_t = torch.from_numpy(buf).unsqueeze(0)  # (1, hop_size)
+        with torch.no_grad():
+            spec, erb_feat, spec_feat = self._df_features_fn(
+                audio_t, self._df_state, self._nb_df, device="cpu"
+            )
+            enhanced = self._model(spec.clone(), erb_feat, spec_feat)[0].cpu()
+            enhanced_c = self._as_complex_fn(enhanced.squeeze(1))
+            if self.atten_lim_db is not None and abs(self.atten_lim_db) > 0:
+                lim = 10.0 ** (-abs(self.atten_lim_db) / 20.0)
+                enhanced_c = self._as_complex_fn(spec.squeeze(1).cpu()) * lim + enhanced_c * (1.0 - lim)
+            out = np.asarray(self._df_state.synthesis(enhanced_c.numpy()), dtype=np.float32).reshape(-1)
+        if len(out) != len(hop):
+            if len(out) > len(hop):
+                out = out[-len(hop) :]
+            else:
+                out = np.pad(out, (0, len(hop) - len(out)))
+        return out
+
+    def _run_df_rolling(self, samples: np.ndarray) -> np.ndarray:
         torch = self._torch
         if hasattr(self._df_state, "reset"):
             try:
