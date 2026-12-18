@@ -514,11 +514,14 @@ class AudioEngine:
         self._in_sr = in_sr
         self._out_sr = out_sr
 
-        # Pre-allocate lock-free ring buffers (~240 ms capacity prevents overflow during OS jitter)
+        # Pre-allocate lock-free ring buffers and seed 25 ms jitter cushion BEFORE
+        # starting output callbacks so 44.1->48 kHz resampler priming never triggers startup XRuns.
         in_cap = int(in_sr * 0.25)
-        out_cap = int(out_sr * 0.25)
+        out_cap = int(out_sr * 0.16)
         self._in_ring = LockFreeRingBuffer(in_cap, channels)
         self._out_ring = LockFreeRingBuffer(out_cap, channels)
+        pre_seed = np.zeros((max(64, int(round(out_sr * 0.025))), channels), dtype=np.float32)
+        self._out_ring.write(pre_seed)
 
         in_block = max(64, int(round(in_sr * (dev_cfg.block_size_ms / 1000.0))))
         out_block = max(64, int(round(out_sr * (dev_cfg.block_size_ms / 1000.0))))
@@ -529,13 +532,21 @@ class AudioEngine:
             return None
 
         # Open & start input/output streams BEFORE starting worker thread.
-        # If explicit 10 ms blocksize fails on open or start (e.g. PaErrorCode -9988 on
-        # certain Windows WASAPI/VB-Cable drivers), retry with native blocksize=0 & shared mode.
-        attempts = [
-            (in_block, out_block, "low", exclusive),
-            (0, 0, "low", False),
-            (0, 0, None, False),
-        ]
+        # In WASAPI shared mode, blocksize=0 avoids PortAudio rechunking overhead when
+        # mic (44.1 kHz) and virtual cable (48 kHz) run on different hardware periods.
+        attempts = (
+            [
+                (in_block, out_block, "low", True),
+                (0, 0, "low", False),
+                (0, 0, None, False),
+            ]
+            if exclusive
+            else [
+                (0, 0, "low", False),
+                (in_block, out_block, "low", False),
+                (0, 0, None, False),
+            ]
+        )
         last_exc: Optional[Exception] = None
         started_ok = False
         for blk_in, blk_out, lat_mode, use_excl in attempts:
@@ -774,11 +785,7 @@ class AudioEngine:
         mon_resampler = FastStreamResampler(INTERNAL_SAMPLE_RATE, self._mon_sr, self._channels)
 
         work_accum = np.zeros((0, self._channels), dtype=np.float32)
-
-        # Pre-seed a tiny 1-frame jitter cushion (10 ms) in output ring to avoid initial underruns
-        if self._out_ring is not None:
-            seed = np.zeros((max(32, int(round(self._out_sr * 0.01))), self._channels), dtype=np.float32)
-            self._out_ring.write(seed)
+        max_out_fill = int(self._out_sr * 0.09)
 
         while not self._stop_event.is_set():
             try:
@@ -826,7 +833,8 @@ class AudioEngine:
                 # Resample 48 kHz -> output virtual mic rate
                 out_block = out_resampler.process(proc)
                 if out_block.shape[0] > 0 and self._out_ring is not None:
-                    self._out_ring.write(out_block)
+                    if self._out_ring.available_read() < max_out_fill:
+                        self._out_ring.write(out_block)
 
                 # Sidetone monitoring push + oscillation/feedback spike check
                 if self._device_cfg.sidetone_enabled and self._mon_ring is not None:

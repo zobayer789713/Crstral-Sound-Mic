@@ -72,7 +72,9 @@ class DeepFilterNetDenoiser(BaseDenoiser):
         self._torch: Any = None
         self._enhance_fn: Any = None
         self._hop_size: int = 480
-        self._ring = np.zeros(0, dtype=np.float32)
+        self._fft_size: int = 960
+        self._context_len: int = 2400
+        self._ring = np.zeros(self._context_len, dtype=np.float32)
 
     def load(self) -> None:
         # Prevent HuggingFace / PyTorch / DeepFilterNet from attempting any network check
@@ -112,7 +114,15 @@ class DeepFilterNetDenoiser(BaseDenoiser):
         self._df_state = df_state
         self._enhance_fn = enhance
         self._hop_size = int(getattr(df_state, "hop_size", lambda: 480)())
-        self._ring = np.zeros(0, dtype=np.float32)
+        self._fft_size = int(getattr(df_state, "fft_size", lambda: 960)())
+        # Keep 50 ms (5 hops) causal rolling context so enhance(..., pad=True) has rich GRU
+        # temporal context and never triggers narrow() negative-length errors on 10 ms frames.
+        self._context_len = max(self._fft_size * 2, self._hop_size * 5)
+        self._ring = np.zeros(self._context_len, dtype=np.float32)
+
+        # Warm up JIT / PyTorch kernels outside the real-time audio callback thread
+        self._run_df(self._ring)
+        self.reset()
 
     def reset(self) -> None:
         if self._df_state is not None and hasattr(self._df_state, "reset"):
@@ -120,46 +130,54 @@ class DeepFilterNetDenoiser(BaseDenoiser):
                 self._df_state.reset()
             except Exception:
                 pass
-        self._ring = np.zeros(0, dtype=np.float32)
+        self._ring = np.zeros(self._context_len, dtype=np.float32)
 
     def process_frame(self, frame: np.ndarray, strength: float = 85.0) -> np.ndarray:
         if self._model is None or self._df_state is None:
             return frame
 
         wet = float(np.clip(strength / 100.0, 0.0, 1.0))
-        if wet <= 0.0:
+        if wet <= 0.0 or len(frame) == 0:
             return frame
 
-        # DeepFilterNet processes multiples of hop_size (480 samples = 10 ms at 48 kHz)
         in_f = np.asarray(frame, dtype=np.float32)
-        if len(in_f) == self._hop_size:
+        n = len(in_f)
+
+        if n >= self._context_len:
             denoised = self._run_df(in_f)
+            self._ring[:] = in_f[-self._context_len :]
         else:
-            # Pad or chunk gracefully if caller supplies non-480 block
-            pad = (-len(in_f)) % self._hop_size
-            work = np.pad(in_f, (0, pad)) if pad else in_f
-            denoised = self._run_df(work)[: len(in_f)]
+            self._ring[: -n] = self._ring[n:]
+            self._ring[-n:] = in_f
+            denoised_ctx = self._run_df(self._ring)
+            denoised = denoised_ctx[-n:]
 
         if wet < 0.999:
-            return (1.0 - wet) * in_f + wet * denoised
+            return ((1.0 - wet) * in_f + wet * denoised).astype(np.float32, copy=False)
         return denoised
 
     def _run_df(self, samples: np.ndarray) -> np.ndarray:
         torch = self._torch
-        tensor = torch.from_numpy(samples).unsqueeze(0)  # shape: (1, T)
+        if hasattr(self._df_state, "reset"):
+            try:
+                self._df_state.reset()
+            except Exception:
+                pass
+
+        buf = np.ascontiguousarray(samples, dtype=np.float32)
+        tensor = torch.from_numpy(buf).unsqueeze(0)  # shape: (1, T)
         with torch.no_grad():
             enhanced = self._enhance_fn(
                 self._model,
                 self._df_state,
                 tensor,
-                pad=False,
+                pad=True,
                 atten_lim_db=self.atten_lim_db,
             )
         out = enhanced.squeeze(0).detach().cpu().numpy().astype(np.float32, copy=False)
         if len(out) != len(samples):
-            # Align length safely if state adds/trims edge samples
             if len(out) > len(samples):
-                out = out[: len(samples)]
+                out = out[-len(samples) :]
             else:
-                out = np.pad(out, (0, len(samples) - len(out)))
+                out = np.pad(out, (len(samples) - len(out), 0))
         return out
