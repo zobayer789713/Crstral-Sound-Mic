@@ -609,9 +609,10 @@ class MainWindow(QMainWindow):
             self.settings.audio.output_device_name = sel_out.name
 
         self._mon_combo.clear()
-        for d in outputs:
-            if not d.is_vb_cable_input:
-                self._mon_combo.addItem(d.name, d.name)
+        mon_outputs = [d for d in outputs if not d.is_vb_cable_input]
+        mon_outputs.sort(key=lambda d: ("s/pdif" in d.name.lower() or "spdif" in d.name.lower()))
+        for d in mon_outputs:
+            self._mon_combo.addItem(d.name, d.name)
         if prev_mon:
             idx = self._mon_combo.findData(prev_mon)
             if idx >= 0:

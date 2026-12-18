@@ -335,10 +335,17 @@ def pick_default_devices(
                 chosen_out = d
                 break
     if chosen_out is None and outputs:
-        for d in outputs:
-            if d.is_vb_cable_input:
-                chosen_out = d
-                break
+        vb_outputs = [d for d in outputs if d.is_vb_cable_input]
+        if vb_outputs:
+            # Prefer standard 2ch CABLE Input / Speakers (VB-Audio) over 16 Ch endpoint
+            vb_outputs.sort(
+                key=lambda d: (
+                    "16 ch" in d.name.lower() or "16ch" in d.name.lower(),
+                    "cable input" not in d.name.lower(),
+                    d.max_output_channels > 2,
+                )
+            )
+            chosen_out = vb_outputs[0]
         if chosen_out is None:
             chosen_out = outputs[0]
 
@@ -519,40 +526,67 @@ class AudioEngine:
                 return sd.WasapiSettings(exclusive=True)
             return None
 
-        # Open input & output streams (gracefully fall back to shared mode if exclusive fails)
-        try:
-            self._in_stream, self._out_stream = self._open_streams(
-                in_dev, out_dev, in_sr, out_sr, in_block, out_block, channels,
-                _make_extra(in_dev.is_wasapi, exclusive),
-                _make_extra(out_dev.is_wasapi, exclusive),
-            )
-        except Exception as exc:
-            if exclusive:
-                exclusive = False
-                warning_msg = f"WASAPI exclusive mode unavailable ({exc}); switched to shared mode."
-                in_sr = self._choose_stream_sr(in_dev, is_input=True, exclusive=False)
-                out_sr = self._choose_stream_sr(out_dev, is_input=False, exclusive=False)
-                self._in_sr = in_sr
-                self._out_sr = out_sr
-                try:
-                    self._in_stream, self._out_stream = self._open_streams(
-                        in_dev, out_dev, in_sr, out_sr,
-                        max(64, int(round(in_sr * 0.01))),
-                        max(64, int(round(out_sr * 0.01))),
-                        channels, None, None,
-                    )
-                except Exception as exc2:
-                    err = f"Failed to open audio streams: {exc2}"
-                    self._set_error(err)
-                    return False, err
-            else:
-                err = f"Failed to open audio streams: {exc}"
-                self._set_error(err)
-                return False, err
+        # Open & start input/output streams BEFORE starting worker thread.
+        # If explicit 10 ms blocksize fails on open or start (e.g. PaErrorCode -9988 on
+        # certain Windows WASAPI/VB-Cable drivers), retry with native blocksize=0 & shared mode.
+        attempts = [
+            (in_block, out_block, "low", exclusive),
+            (0, 0, "low", False),
+            (0, 0, None, False),
+        ]
+        last_exc: Optional[Exception] = None
+        started_ok = False
+        for blk_in, blk_out, lat_mode, use_excl in attempts:
+            try:
+                cur_in_sr = in_sr if use_excl == exclusive else self._choose_stream_sr(in_dev, is_input=True, exclusive=use_excl)
+                cur_out_sr = out_sr if use_excl == exclusive else self._choose_stream_sr(out_dev, is_input=False, exclusive=use_excl)
+                self._in_sr = cur_in_sr
+                self._out_sr = cur_out_sr
+                self._in_stream, self._out_stream = self._open_streams(
+                    in_dev, out_dev, cur_in_sr, cur_out_sr, blk_in, blk_out, channels,
+                    _make_extra(in_dev.is_wasapi, use_excl),
+                    _make_extra(out_dev.is_wasapi, use_excl),
+                    latency=lat_mode,
+                )
+                self._in_stream.start()
+                self._out_stream.start()
+                if exclusive and not use_excl:
+                    exclusive = False
+                    warning_msg = "WASAPI exclusive mode unavailable; switched to shared mode."
+                started_ok = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                for s in (self._in_stream, self._out_stream):
+                    if s is not None:
+                        try:
+                            s.stop()
+                            s.close()
+                        except Exception:
+                            pass
+                self._in_stream = None
+                self._out_stream = None
 
-        # Optional sidetone monitoring stream (always shared mode so Windows mixer isn't blocked)
+        if not started_ok:
+            err = f"Audio stream failed to start (In: '{in_dev.name}', Out: '{out_dev.name}'): {last_exc}"
+            self._set_error(err)
+            return False, err
+
+        # Optional sidetone monitoring stream (non-fatal if monitor device e.g. S/PDIF fails)
         if dev_cfg.sidetone_enabled:
             self._start_sidetone_stream(dev_cfg.monitor_device_name, out_dev, channels, outputs)
+            if self._mon_stream is not None:
+                try:
+                    self._mon_stream.start()
+                except Exception as mon_exc:
+                    try:
+                        self._mon_stream.close()
+                    except Exception:
+                        pass
+                    self._mon_stream = None
+                    self._mon_ring = None
+                    mon_warn = f"Sidetone monitor failed to start ({mon_exc}). Choose your headphones/speakers in Monitor device."
+                    warning_msg = f"{warning_msg} | {mon_warn}" if warning_msg else mon_warn
 
         self._underruns = 0
         self._overruns = 0
@@ -572,24 +606,13 @@ class AudioEngine:
         )
         self._worker_thread.start()
 
-        try:
-            self._in_stream.start()
-            self._out_stream.start()
-            if self._mon_stream is not None:
-                self._mon_stream.start()
-        except Exception as exc:
-            self.stop()
-            err = f"Audio stream failed to start (device may be unplugged or in use): {exc}"
-            self._set_error(err)
-            return False, err
-
         with self._telemetry_lock:
             self._telemetry = EngineTelemetry(
                 running=True,
                 input_device=in_dev.name,
                 output_device=out_dev.name,
-                input_sr=in_sr,
-                output_sr=out_sr,
+                input_sr=self._in_sr,
+                output_sr=self._out_sr,
                 channels=channels,
                 wasapi_exclusive=exclusive,
                 sidetone_active=dev_cfg.sidetone_enabled and self._mon_stream is not None,
@@ -609,10 +632,10 @@ class AudioEngine:
         channels: int,
         in_extra,
         out_extra,
+        latency: Optional[str] = "low",
     ):
         assert sd is not None
         out_ch = min(channels, out_dev.max_output_channels)
-        # Note: if out_dev is stereo-only and we are mono, sounddevice or callback duplicates mono to stereo
         stream_out_ch = 2 if (out_dev.max_output_channels >= 2 and channels == 1) else out_ch
 
         def input_callback(indata: np.ndarray, frames: int, time_info, status) -> None:
@@ -620,7 +643,6 @@ class AudioEngine:
                 if getattr(status, "input_overflow", False):
                     self._overruns += 1
             if self._in_ring is not None:
-                # indata shape (frames, channels)
                 written = self._in_ring.write(indata[:, :channels])
                 if written < frames:
                     self._overruns += 1
@@ -650,7 +672,7 @@ class AudioEngine:
             samplerate=in_sr,
             blocksize=in_block,
             dtype="float32",
-            latency="low",
+            latency=latency,
             callback=input_callback,
             extra_settings=in_extra,
         )
@@ -660,7 +682,7 @@ class AudioEngine:
             samplerate=out_sr,
             blocksize=out_block,
             dtype="float32",
-            latency="low",
+            latency=latency,
             callback=output_callback,
             extra_settings=out_extra,
         )
@@ -681,11 +703,11 @@ class AudioEngine:
                     mon_dev = d
                     break
         if mon_dev is None:
-            # Pick a real non-VB-Cable playback device (headphones)
-            for d in outputs:
-                if not d.is_vb_cable_input and d.index != primary_out.index:
-                    mon_dev = d
-                    break
+            # Pick a real non-VB-Cable playback device (prefer Headphones/Speakers over S/PDIF)
+            candidates = [d for d in outputs if not d.is_vb_cable_input and d.index != primary_out.index]
+            candidates.sort(key=lambda d: ("s/pdif" in d.name.lower() or "spdif" in d.name.lower()))
+            if candidates:
+                mon_dev = candidates[0]
         if mon_dev is None:
             return
 
@@ -710,19 +732,21 @@ class AudioEngine:
                 outdata[:, 0] = buf[:, 0]
                 outdata[:, 1] = buf[:, 0]
 
-        try:
-            self._mon_stream = sd.OutputStream(
-                device=mon_dev.index,
-                channels=mon_ch,
-                samplerate=self._mon_sr,
-                blocksize=mon_block,
-                dtype="float32",
-                latency="low",
-                callback=mon_callback,
-            )
-        except Exception:
-            self._mon_stream = None
-            self._mon_ring = None
+        for blk in (mon_block, 0):
+            try:
+                self._mon_stream = sd.OutputStream(
+                    device=mon_dev.index,
+                    channels=mon_ch,
+                    samplerate=self._mon_sr,
+                    blocksize=blk,
+                    dtype="float32",
+                    latency="low" if blk else None,
+                    callback=mon_callback,
+                )
+                return
+            except Exception:
+                self._mon_stream = None
+        self._mon_ring = None
 
     def _check_sidetone_risk(self, dev_cfg: AudioDeviceConfig, primary_out: AudioDeviceInfo) -> Optional[str]:
         if not dev_cfg.sidetone_enabled:
