@@ -212,21 +212,25 @@ def _is_vb_cable_name(lower_name: str) -> bool:
     )
 
 
-def list_audio_devices() -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo], bool]:
+def list_audio_devices(
+    refresh_portaudio: bool = False,
+) -> Tuple[List[AudioDeviceInfo], List[AudioDeviceInfo], bool]:
     """
     Query available input and output audio devices.
     Prefers Windows WASAPI host API when available, and falls back to MME/DirectSound
     for VB-Audio Virtual Cable if WASAPI does not expose it.
+    Only pass refresh_portaudio=True when all audio streams are stopped.
     Returns (input_devices, output_devices, vb_cable_detected).
     """
     if sd is None:
         return [], [], False
 
-    try:
-        sd._terminate()
-        sd._initialize()
-    except Exception:
-        pass
+    if refresh_portaudio:
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass
 
     try:
         devices = sd.query_devices()
@@ -461,8 +465,18 @@ class AudioEngine:
         self.stop()
         self._device_cfg = dev_cfg
 
-        in_dev = self._find_device_by_name(dev_cfg.input_device_name, is_input=True)
-        out_dev = self._find_device_by_name(dev_cfg.output_device_name, is_input=False)
+        inputs, outputs, _ = list_audio_devices(refresh_portaudio=False)
+        in_dev = None
+        if dev_cfg.input_device_name:
+            in_dev = next((d for d in inputs if d.name == dev_cfg.input_device_name), None)
+        out_dev = None
+        if dev_cfg.output_device_name:
+            out_dev = next((d for d in outputs if d.name == dev_cfg.output_device_name), None)
+        if in_dev is None or out_dev is None:
+            def_in, def_out = pick_default_devices(inputs, outputs)
+            in_dev = in_dev or def_in
+            out_dev = out_dev or def_out
+
         if in_dev is None or out_dev is None:
             err = "No input or output audio device available."
             self._set_error(err)
@@ -479,6 +493,11 @@ class AudioEngine:
         self.chain.reset()
 
         warning_msg: Optional[str] = None
+        if in_dev.is_vb_cable_output:
+            warning_msg = (
+                "Input Microphone is set to 'CABLE Output (VB-Audio Virtual Cable)'. "
+                "Please select your physical microphone in 'Input Microphone' and 'Speakers (VB-Audio Virtual Cable)' in 'Virtual Mic Output'."
+            )
         exclusive = bool(dev_cfg.wasapi_exclusive)
 
         in_sr = self._choose_stream_sr(in_dev, is_input=True, exclusive=exclusive)
@@ -533,7 +552,7 @@ class AudioEngine:
 
         # Optional sidetone monitoring stream (always shared mode so Windows mixer isn't blocked)
         if dev_cfg.sidetone_enabled:
-            self._start_sidetone_stream(dev_cfg.monitor_device_name, out_dev, channels)
+            self._start_sidetone_stream(dev_cfg.monitor_device_name, out_dev, channels, outputs)
 
         self._underruns = 0
         self._overruns = 0
@@ -647,9 +666,14 @@ class AudioEngine:
         )
         return in_stream, out_stream
 
-    def _start_sidetone_stream(self, monitor_name: Optional[str], primary_out: AudioDeviceInfo, channels: int) -> None:
+    def _start_sidetone_stream(
+        self,
+        monitor_name: Optional[str],
+        primary_out: AudioDeviceInfo,
+        channels: int,
+        outputs: List[AudioDeviceInfo],
+    ) -> None:
         assert sd is not None
-        _, outputs, _ = list_audio_devices()
         mon_dev: Optional[AudioDeviceInfo] = None
         if monitor_name:
             for d in outputs:

@@ -275,7 +275,7 @@ class MainWindow(QMainWindow):
         self._out_combo.currentIndexChanged.connect(self._on_device_changed)
 
         self._refresh_btn = QPushButton("Refresh")
-        self._refresh_btn.clicked.connect(lambda: self._refresh_devices(preserve_selection=True))
+        self._refresh_btn.clicked.connect(self._on_refresh_clicked)
 
         self._exclusive_chk = QCheckBox("WASAPI Exclusive")
         self._exclusive_chk.setChecked(self.settings.audio.wasapi_exclusive)
@@ -569,9 +569,16 @@ class MainWindow(QMainWindow):
             self._tray.update_presets(names, self.settings.active_preset)
         self._suppress_ui_events = False
 
-    def _refresh_devices(self, preserve_selection: bool = True) -> None:
+    def _on_refresh_clicked(self) -> None:
+        was_running = self.engine.is_running()
+        self.engine.stop()
+        self._refresh_devices(preserve_selection=True, refresh_portaudio=True)
+        if was_running or self.settings.auto_start_processing:
+            self._start_engine()
+
+    def _refresh_devices(self, preserve_selection: bool = True, refresh_portaudio: bool = False) -> None:
         self._suppress_ui_events = True
-        inputs, outputs, vb_ok = list_audio_devices()
+        inputs, outputs, vb_ok = list_audio_devices(refresh_portaudio=refresh_portaudio)
         self._vb_banner.setVisible(not vb_ok)
 
         prev_in = self.settings.audio.input_device_name if preserve_selection else None
