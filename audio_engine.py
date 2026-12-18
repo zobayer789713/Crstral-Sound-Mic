@@ -165,8 +165,10 @@ class FastStreamResampler:
             return block
 
         if self._soxr_stream is not None:
-            out = self._soxr_stream.resample_chunk(block, last=False)
-            return np.asarray(out, dtype=np.float32)
+            out = np.asarray(self._soxr_stream.resample_chunk(block, last=False), dtype=np.float32)
+            if out.ndim == 1:
+                out = out.reshape(-1, block.shape[1])
+            return out
 
         # Zero-overhead vectorized phase-continuous interpolation fallback
         n_in = block.shape[0]
@@ -771,6 +773,8 @@ class AudioEngine:
         out_resampler = FastStreamResampler(INTERNAL_SAMPLE_RATE, self._out_sr, self._channels)
         mon_resampler = FastStreamResampler(INTERNAL_SAMPLE_RATE, self._mon_sr, self._channels)
 
+        work_accum = np.zeros((0, self._channels), dtype=np.float32)
+
         # Pre-seed a tiny 1-frame jitter cushion (10 ms) in output ring to avoid initial underruns
         if self._out_ring is not None:
             seed = np.zeros((max(32, int(round(self._out_sr * 0.01))), self._channels), dtype=np.float32)
@@ -793,30 +797,42 @@ class AudioEngine:
 
                 # Resample input -> 48 kHz internal rate if device is 44.1 / 96 kHz
                 work = in_resampler.process(raw_in)
+                if work.shape[0] == 0:
+                    continue
+
+                if work_accum.shape[0] == 0 and work.shape[0] == FRAME_SIZE:
+                    frame_48k = work
+                else:
+                    work_accum = np.vstack([work_accum, work]) if work_accum.shape[0] > 0 else work
+                    if work_accum.shape[0] < FRAME_SIZE:
+                        continue
+                    frame_48k = work_accum[:FRAME_SIZE]
+                    work_accum = work_accum[FRAME_SIZE:]
 
                 # Feed calibration tap if wizard is recording
                 if self._cal_active:
-                    mono_cal = np.mean(work, axis=1, dtype=np.float32) if work.shape[1] > 1 else work[:, 0].copy()
+                    mono_cal = np.mean(frame_48k, axis=1, dtype=np.float32) if frame_48k.shape[1] > 1 else frame_48k[:, 0].copy()
                     with self._cal_lock:
                         if self._cal_active:
                             self._cal_samples.append(mono_cal)
 
-                # Run 9-stage voice chain at 48 kHz
+                # Run 9-stage voice chain at exact 48 kHz / 480-sample frame
                 if self._channels == 1:
-                    proc_1d = self.chain.process_block(work[:, 0])
+                    proc_1d = self.chain.process_block(frame_48k[:, 0])
                     proc = proc_1d[:, np.newaxis]
                 else:
-                    proc = self.chain.process_block(work)
+                    proc = self.chain.process_block(frame_48k)
 
                 # Resample 48 kHz -> output virtual mic rate
                 out_block = out_resampler.process(proc)
-                if self._out_ring is not None:
+                if out_block.shape[0] > 0 and self._out_ring is not None:
                     self._out_ring.write(out_block)
 
                 # Sidetone monitoring push + oscillation/feedback spike check
                 if self._device_cfg.sidetone_enabled and self._mon_ring is not None:
                     mon_block = mon_resampler.process(proc)
-                    self._mon_ring.write(mon_block)
+                    if mon_block.shape[0] > 0:
+                        self._mon_ring.write(mon_block)
 
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 cpu_pct = (elapsed_ms / FRAME_DURATION_MS) * 100.0

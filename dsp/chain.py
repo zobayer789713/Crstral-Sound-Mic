@@ -214,6 +214,8 @@ class VoiceProcessingChain:
             block = audio
 
         n_samples, n_ch = block.shape
+        if n_samples == 0:
+            return audio.astype(np.float32, copy=True)
         if n_ch != self.channels:
             self.set_channels(n_ch)
 
