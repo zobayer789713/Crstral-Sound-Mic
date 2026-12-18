@@ -50,37 +50,64 @@ class CompressorProcessor:
         else:
             makeup_db = float(cfg.manual_makeup_db)
 
-        out = frame.copy()
+        out = np.array(frame, dtype=np.float32, copy=True)
         step = 16
+        n = len(out)
+        n_blocks = n // step
+        rem = n % step
+        att_s = math.exp(-step / max(1.0, self.sample_rate * (cfg.attack_ms / 1000.0)))
+        rel_s = math.exp(-step / max(1.0, self.sample_rate * (cfg.release_ms / 1000.0)))
+        slope = 1.0 - 1.0 / ratio
+        half_knee = knee * 0.5
         max_gr = 0.0
 
-        for start in range(0, len(out), step):
-            end = min(start + step, len(out))
-            chunk = out[start:end]
-            # Hybrid detector: 70% RMS + 30% peak catches sharp vocal transients gently
-            rms = math.sqrt(float(np.mean(chunk * chunk)) + EPS * EPS)
-            peak = float(np.max(np.abs(chunk)))
-            det = 0.7 * rms + 0.3 * peak
-            det_db = 20.0 * math.log10(max(det, EPS))
+        if n_blocks > 0:
+            blocks = out[: n_blocks * step].reshape(n_blocks, step)
+            rms_arr = np.sqrt(np.mean(blocks * blocks, axis=1) + EPS * EPS)
+            peak_arr = np.max(np.abs(blocks), axis=1)
+            det_list = (0.7 * rms_arr + 0.3 * peak_arr).tolist()
+            gains_lin = np.empty(n_blocks, dtype=np.float32)
+            env_db = self._env_db
 
-            c = attack if det_db > self._env_db else release
-            c_step = c ** (end - start)
-            self._env_db = c_step * self._env_db + (1.0 - c_step) * det_db
+            for i, det in enumerate(det_list):
+                det_db = 20.0 * math.log10(det if det > EPS else EPS)
+                c = att_s if det_db > env_db else rel_s
+                env_db = c * env_db + (1.0 - c) * det_db
 
-            # Soft-knee transfer curve
-            over = self._env_db - thresh
-            if over <= -knee * 0.5:
-                gr_db = 0.0
-            elif over < knee * 0.5:
-                # Quadratic soft knee
-                x = over + knee * 0.5
-                gr_db = -((1.0 - 1.0 / ratio) * (x * x) / (2.0 * knee))
-            else:
-                gr_db = -(over * (1.0 - 1.0 / ratio))
+                over = env_db - thresh
+                if over <= -half_knee:
+                    gr_db = 0.0
+                elif over < half_knee:
+                    x = over + half_knee
+                    gr_db = -(slope * (x * x) / (2.0 * knee))
+                else:
+                    gr_db = -(over * slope)
 
+                gains_lin[i] = 10.0 ** ((gr_db + makeup_db) * 0.05)
+                if -gr_db > max_gr:
+                    max_gr = -gr_db
+
+            self._env_db = env_db
             self._gain_db = gr_db
-            total_db = gr_db + makeup_db
-            out[start:end] *= db_to_lin(total_db)
+            blocks *= gains_lin[:, np.newaxis]
+
+        if rem > 0:
+            tail = out[n_blocks * step :]
+            rms = math.sqrt(float(np.mean(tail * tail)) + EPS * EPS)
+            peak = float(np.max(np.abs(tail)))
+            det_db = 20.0 * math.log10(max(0.7 * rms + 0.3 * peak, EPS))
+            c = att_s if det_db > self._env_db else rel_s
+            self._env_db = c * self._env_db + (1.0 - c) * det_db
+            over = self._env_db - thresh
+            if over <= -half_knee:
+                gr_db = 0.0
+            elif over < half_knee:
+                x = over + half_knee
+                gr_db = -(slope * (x * x) / (2.0 * knee))
+            else:
+                gr_db = -(over * slope)
+            self._gain_db = gr_db
+            tail *= db_to_lin(gr_db + makeup_db)
             if -gr_db > max_gr:
                 max_gr = -gr_db
 

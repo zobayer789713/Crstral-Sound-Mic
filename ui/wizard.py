@@ -82,10 +82,10 @@ def analyze_calibration_audio(
     adj_noise_db = noise_floor_db + suggested_gain_db
     adj_speech_db = speech_rms_db + suggested_gain_db
 
-    # Gate sits comfortably between room noise floor (+9 dB margin) and quiet speech (-12 dB margin)
-    raw_gate = max(adj_noise_db + 9.0, -56.0)
-    max_safe_gate = adj_speech_db - 10.0
-    suggested_gate_db = float(np.clip(min(raw_gate, max_safe_gate), -62.0, -28.0))
+    # Gate sits comfortably between room noise floor (+8 dB margin) and quiet speech (-14 dB margin)
+    raw_gate = max(adj_noise_db + 8.0, -58.0)
+    max_safe_gate = adj_speech_db - 14.0
+    suggested_gate_db = float(np.clip(min(raw_gate, max_safe_gate), -62.0, -32.0))
     suggested_gate_db = round(suggested_gate_db, 1)
 
     # Spectral balance analysis on speech to pick best EQ preset
@@ -119,9 +119,8 @@ def analyze_calibration_audio(
 
             snr_db = speech_rms_db - noise_floor_db
             mud_excess = mud_db - pres_db
-            if snr_db < 18.0 or (air_db - pres_db) < -16.0:
+            if snr_db < 16.0 or (air_db - pres_db) < -18.0:
                 suggested_preset = "Budget Mic Fix"
-                suggest_dereverb = True
             elif mud_excess > 18.0:
                 suggested_preset = "Bright Clear"
             elif (low_db - mud_db) > 2.5 and (pres_db - air_db) < 12.0:
@@ -131,7 +130,7 @@ def analyze_calibration_audio(
             else:
                 suggested_preset = "Warm Podcast"
 
-            if mud_excess > 16.5 and snr_db < 26.0:
+            if mud_excess > 19.0 and snr_db < 20.0:
                 suggest_dereverb = True
 
     summary = (

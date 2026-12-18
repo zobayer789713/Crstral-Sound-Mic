@@ -69,32 +69,56 @@ class DeEsserProcessor:
         release = math.exp(-1.0 / max(1.0, self.sample_rate * 0.040))   # 40 ms release
 
         step = 16
+        n = len(sib_band)
+        n_blocks = n // step
+        rem = n % step
+        att_s = math.exp(-step / max(1.0, self.sample_rate * 0.0015))
+        rel_s = math.exp(-step / max(1.0, self.sample_rate * 0.040))
+        eps_sq = EPS * EPS
+
         attenuated_sib = sib_band.copy()
         max_gr = 0.0
 
-        for start in range(0, len(sib_band), step):
-            end = min(start + step, len(sib_band))
-            chunk = sib_band[start:end]
-            rms_sq = float(np.mean(chunk * chunk))
-            c = attack if rms_sq > self._env_sib else release
-            c_step = c ** (end - start)
-            self._env_sib = c_step * self._env_sib + (1.0 - c_step) * rms_sq
-            sib_db = 10.0 * math.log10(max(self._env_sib, EPS * EPS))
+        if n_blocks > 0:
+            blocks = attenuated_sib[: n_blocks * step].reshape(n_blocks, step)
+            sq_list = np.mean(blocks * blocks, axis=1).tolist()
+            gains_lin = np.ones(n_blocks, dtype=np.float32)
+            env_sib = self._env_sib
+            gain_db = self._gain_db
 
-            if sib_db > thresh_db:
-                excess = sib_db - thresh_db
-                # 3:1 compression on excess sibilance, capped at max_red_db
-                target_red = min(max_red_db, excess * 0.75)
-                target_gain_db = -target_red
-            else:
-                target_gain_db = 0.0
+            for i, rms_sq in enumerate(sq_list):
+                c = att_s if rms_sq > env_sib else rel_s
+                env_sib = c * env_sib + (1.0 - c) * rms_sq
+                sib_db = 10.0 * math.log10(env_sib if env_sib > eps_sq else eps_sq)
 
-            g_c = attack if target_gain_db < self._gain_db else release
-            g_c_step = g_c ** (end - start)
-            self._gain_db = g_c_step * self._gain_db + (1.0 - g_c_step) * target_gain_db
+                if sib_db > thresh_db:
+                    target_red = (sib_db - thresh_db) * 0.75
+                    target_gain_db = -(max_red_db if target_red > max_red_db else target_red)
+                else:
+                    target_gain_db = 0.0
 
+                g_c = att_s if target_gain_db < gain_db else rel_s
+                gain_db = g_c * gain_db + (1.0 - g_c) * target_gain_db
+                if gain_db < -0.05:
+                    gains_lin[i] = 10.0 ** (gain_db * 0.05)
+                if -gain_db > max_gr:
+                    max_gr = -gain_db
+
+            self._env_sib = env_sib
+            self._gain_db = gain_db
+            blocks *= gains_lin[:, np.newaxis]
+
+        if rem > 0:
+            tail = attenuated_sib[n_blocks * step :]
+            rms_sq = float(np.mean(tail * tail))
+            c = att_s if rms_sq > self._env_sib else rel_s
+            self._env_sib = c * self._env_sib + (1.0 - c) * rms_sq
+            sib_db = 10.0 * math.log10(max(self._env_sib, eps_sq))
+            target_gain_db = -min(max_red_db, (sib_db - thresh_db) * 0.75) if sib_db > thresh_db else 0.0
+            g_c = att_s if target_gain_db < self._gain_db else rel_s
+            self._gain_db = g_c * self._gain_db + (1.0 - g_c) * target_gain_db
             if self._gain_db < -0.05:
-                attenuated_sib[start:end] *= db_to_lin(self._gain_db)
+                tail *= db_to_lin(self._gain_db)
             if -self._gain_db > max_gr:
                 max_gr = -self._gain_db
 

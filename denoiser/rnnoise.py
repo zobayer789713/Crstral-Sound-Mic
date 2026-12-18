@@ -73,6 +73,7 @@ class RNNoiseDenoiser(BaseDenoiser):
         self.sample_rate = sample_rate
         self._backend_kind: Optional[str] = None
         self._backend: Any = None
+        self._pyrnnoise_needs_2d: bool = False
         self._vad_prob: float = 0.0
 
     def load(self) -> None:
@@ -80,7 +81,16 @@ class RNNoiseDenoiser(BaseDenoiser):
         try:
             import pyrnnoise  # type: ignore
 
+            backend = pyrnnoise.RNNoise(sample_rate=48000)
+            probe = np.zeros(RNNOISE_FRAME_SIZE, dtype=np.int16)
+            needs_2d = False
+            try:
+                list(backend.denoise_chunk(probe))
+            except Exception:
+                list(backend.denoise_chunk(probe[np.newaxis, :]))
+                needs_2d = True
             self._backend = pyrnnoise.RNNoise(sample_rate=48000)
+            self._pyrnnoise_needs_2d = needs_2d
             self._backend_kind = "pyrnnoise"
             return
         except Exception:
@@ -158,26 +168,33 @@ class RNNoiseDenoiser(BaseDenoiser):
 
     def _process_480(self, chunk_480: np.ndarray) -> np.ndarray:
         if self._backend_kind == "pyrnnoise":
-            int16_audio = np.clip(chunk_480 * 32767.0, -32768, 32767).astype(np.int16)
+            peak = float(np.max(np.abs(chunk_480)))
+            scale = (peak / 0.92) if peak > 0.92 else 1.0
+            norm = (chunk_480 / scale) if scale > 1.0 else chunk_480
+            int16_audio = np.clip(norm * 32767.0, -32768.0, 32767.0).astype(np.int16)
+            inp = int16_audio[np.newaxis, :] if self._pyrnnoise_needs_2d else int16_audio
+            results = list(self._backend.denoise_chunk(inp))
+            if not results:
+                return chunk_480
+            if len(results) == 1:
+                vad_prob, denoised = results[0]
+                self._vad_prob = float(np.mean(vad_prob)) if np.ndim(vad_prob) else float(vad_prob)
+                arr = np.asarray(denoised, dtype=np.float32).reshape(-1)
+                return arr[: len(chunk_480)] * (scale / 32767.0)
             denoised_chunks = []
-            try:
-                it = self._backend.denoise_chunk(int16_audio)
-                results = list(it)
-            except Exception:
-                # pyrnnoise >=0.3 expects shape (channels, samples)
-                results = list(self._backend.denoise_chunk(int16_audio[np.newaxis, :]))
             for vad_prob, denoised in results:
                 self._vad_prob = float(np.mean(vad_prob)) if np.ndim(vad_prob) else float(vad_prob)
                 denoised_chunks.append(np.asarray(denoised).reshape(-1))
-            if not denoised_chunks:
-                return chunk_480
-            merged = np.concatenate(denoised_chunks).astype(np.float32) / 32767.0
+            merged = np.concatenate(denoised_chunks).astype(np.float32) * (scale / 32767.0)
             return merged[: len(chunk_480)]
 
         if self._backend_kind == "wrapper":
-            int16_bytes = np.clip(chunk_480 * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+            peak = float(np.max(np.abs(chunk_480)))
+            scale = (peak / 0.92) if peak > 0.92 else 1.0
+            norm = (chunk_480 / scale) if scale > 1.0 else chunk_480
+            int16_bytes = np.clip(norm * 32767.0, -32768, 32767).astype(np.int16).tobytes()
             res_bytes = self._backend.filter(int16_bytes)
-            return np.frombuffer(res_bytes, dtype=np.int16).astype(np.float32) / 32767.0
+            return np.frombuffer(res_bytes, dtype=np.int16).astype(np.float32) * (scale / 32767.0)
 
         if self._backend_kind == "ctypes":
             return self._backend.process_480(chunk_480)

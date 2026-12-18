@@ -155,7 +155,7 @@ class FastStreamResampler:
                     self.dst_sr,
                     self.channels,
                     dtype="float32",
-                    quality="HQ",
+                    quality="MQ",
                 )
             except Exception:
                 self._soxr_stream = None

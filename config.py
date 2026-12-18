@@ -307,35 +307,39 @@ def build_full_preset(name: str) -> VoiceChainConfig:
         setattr(cfg.eq, k, v)
 
     if name == "Natural":
-        cfg.denoiser.strength = 75.0
-        cfg.compressor.ratio = 2.5
+        cfg.denoiser.strength = 68.0
+        cfg.gate.threshold_db = -48.0
+        cfg.compressor.ratio = 2.2
         cfg.compressor.threshold_db = -18.0
         cfg.deesser.max_reduction_db = 4.5
     elif name == "Warm Podcast":
-        cfg.denoiser.strength = 85.0
-        cfg.compressor.ratio = 3.0
+        cfg.denoiser.strength = 75.0
+        cfg.gate.threshold_db = -46.0
+        cfg.compressor.ratio = 2.8
         cfg.compressor.threshold_db = -20.0
-        cfg.deesser.max_reduction_db = 6.0
+        cfg.deesser.max_reduction_db = 5.5
     elif name == "Bright Clear":
-        cfg.denoiser.strength = 85.0
-        cfg.compressor.ratio = 3.0
+        cfg.denoiser.strength = 75.0
+        cfg.gate.threshold_db = -46.0
+        cfg.compressor.ratio = 2.8
         cfg.deesser.threshold_db = -28.0
-        cfg.deesser.max_reduction_db = 7.5
+        cfg.deesser.max_reduction_db = 7.0
     elif name == "Deep Radio Voice":
         cfg.highpass.cutoff_hz = 70.0
-        cfg.denoiser.strength = 85.0
-        cfg.compressor.ratio = 3.5
+        cfg.denoiser.strength = 75.0
+        cfg.gate.threshold_db = -46.0
+        cfg.compressor.ratio = 3.2
         cfg.compressor.threshold_db = -22.0
         cfg.agc.target_lufs = -16.5
     elif name == "Budget Mic Fix":
-        cfg.highpass.cutoff_hz = 90.0
-        cfg.denoiser.strength = 92.0
+        cfg.highpass.cutoff_hz = 85.0
+        cfg.denoiser.strength = 82.0
         cfg.denoiser.dereverb_enabled = False
         cfg.denoiser.dereverb_strength = 25.0
-        cfg.gate.threshold_db = -36.0
+        cfg.gate.threshold_db = -44.0
         cfg.deesser.threshold_db = -28.0
-        cfg.deesser.max_reduction_db = 7.0
-        cfg.compressor.ratio = 3.2
+        cfg.deesser.max_reduction_db = 6.5
+        cfg.compressor.ratio = 3.0
         cfg.compressor.threshold_db = -21.0
     return cfg
 

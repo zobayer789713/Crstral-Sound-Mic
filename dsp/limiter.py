@@ -35,24 +35,44 @@ class LimiterProcessor:
         release = math.exp(-1.0 / max(1.0, self.sample_rate * (cfg.release_ms / 1000.0)))
         attack = math.exp(-1.0 / max(1.0, self.sample_rate * 0.0004))  # 0.4 ms ultra-fast attack
 
-        out = frame.copy()
-        step = 8  # ~0.17 ms sub-blocks for tight transient control
+        out = np.array(frame, dtype=np.float32, copy=True)
+        step = 8
+        n = len(out)
+        n_blocks = n // step
+        rem = n % step
+        att_s = math.exp(-step / max(1.0, self.sample_rate * 0.0004))
+        rel_s = math.exp(-step / max(1.0, self.sample_rate * (cfg.release_ms / 1000.0)))
         min_gain = 1.0
 
-        for start in range(0, len(out), step):
-            end = min(start + step, len(out))
-            chunk = out[start:end]
-            peak = float(np.max(np.abs(chunk)))
+        if n_blocks > 0:
+            blocks = out[: n_blocks * step].reshape(n_blocks, step)
+            peak_list = np.max(np.abs(blocks), axis=1).tolist()
+            gains_lin = np.empty(n_blocks, dtype=np.float32)
+            gain = self._gain
+
+            for i, peak in enumerate(peak_list):
+                target_gain = ceiling / peak if peak > ceiling else 1.0
+                if target_gain < gain:
+                    cand = att_s * gain + (1.0 - att_s) * target_gain
+                    gain = target_gain if target_gain < cand else cand
+                else:
+                    gain = rel_s * gain + (1.0 - rel_s) * target_gain
+                gains_lin[i] = gain
+                if gain < min_gain:
+                    min_gain = gain
+
+            self._gain = gain
+            blocks *= gains_lin[:, np.newaxis]
+
+        if rem > 0:
+            tail = out[n_blocks * step :]
+            peak = float(np.max(np.abs(tail)))
             target_gain = min(1.0, ceiling / max(peak, EPS))
-
             if target_gain < self._gain:
-                c = attack ** (end - start)
-                self._gain = min(target_gain, c * self._gain + (1.0 - c) * target_gain)
+                self._gain = min(target_gain, att_s * self._gain + (1.0 - att_s) * target_gain)
             else:
-                c = release ** (end - start)
-                self._gain = c * self._gain + (1.0 - c) * target_gain
-
-            out[start:end] *= self._gain
+                self._gain = rel_s * self._gain + (1.0 - rel_s) * target_gain
+            tail *= self._gain
             if self._gain < min_gain:
                 min_gain = self._gain
 

@@ -26,15 +26,19 @@ class SpectralDereverb:
         self._window = np.sqrt(np.hanning(fft_size).astype(np.float32) + 1e-12)
         self._in_buf = np.zeros(fft_size, dtype=np.float32)
         self._out_buf = np.zeros(fft_size, dtype=np.float32)
-        self._reverb_psd = np.full(fft_size // 2 + 1, 1e-8, dtype=np.float32)
-        self._prev_mag2 = np.full(fft_size // 2 + 1, 1e-8, dtype=np.float32)
-        self._prev_gain = np.ones(fft_size // 2 + 1, dtype=np.float32)
+        n_bins = fft_size // 2 + 1
+        self._reverb_psd = np.full(n_bins, 1e-8, dtype=np.float32)
+        self._delay_frames = 5  # 50 ms delay separates late room tail from direct vocal formants
+        self._mag_delay_ring = np.full((self._delay_frames, n_bins), 1e-8, dtype=np.float32)
+        self._delay_idx = 0
+        self._prev_gain = np.ones(n_bins, dtype=np.float32)
 
     def reset(self) -> None:
         self._in_buf.fill(0.0)
         self._out_buf.fill(0.0)
         self._reverb_psd.fill(1e-8)
-        self._prev_mag2.fill(1e-8)
+        self._mag_delay_ring.fill(1e-8)
+        self._delay_idx = 0
         self._prev_gain.fill(1.0)
 
     def process(self, frame: np.ndarray, strength: float = 45.0) -> np.ndarray:
@@ -67,18 +71,19 @@ class SpectralDereverb:
         spec = np.fft.rfft(windowed)
         mag2 = (spec.real * spec.real + spec.imag * spec.imag) + 1e-12
 
-        # Estimate delayed late reverberant tail from previous frame's energy
-        # Decay factor ~0.82 corresponds to ~100ms effective tail tracking per 10ms hop
-        decay = 0.78 + 0.14 * wet
-        self._reverb_psd = decay * self._reverb_psd + (1.0 - decay) * self._prev_mag2
-        self._prev_mag2 = mag2
+        # Estimate late reverberant tail from >=50 ms delayed energy so direct speech stays rich
+        delayed_mag2 = self._mag_delay_ring[self._delay_idx]
+        decay = 0.84 + 0.08 * wet
+        self._reverb_psd = decay * self._reverb_psd + (1.0 - decay) * delayed_mag2
+        self._mag_delay_ring[self._delay_idx] = mag2
+        self._delay_idx = (self._delay_idx + 1) % self._delay_frames
 
-        # Attenuate bins dominated by decaying reverb tail while protecting direct onsets
-        reverb_est = (0.35 + 0.85 * wet) * self._reverb_psd
+        # Gently attenuate only decaying late tails while preserving vocal body & air
+        reverb_est = (0.25 + 0.55 * wet) * self._reverb_psd
         direct_ratio = np.maximum(mag2 - reverb_est, 0.0) / mag2
-        floor = 0.22 - 0.14 * wet
+        floor = 0.38 - 0.20 * wet
         target_gain = np.clip(direct_ratio, floor, 1.0)
-        gain = 0.5 * self._prev_gain + 0.5 * target_gain
+        gain = 0.6 * self._prev_gain + 0.4 * target_gain
         self._prev_gain = gain
 
         cleaned = np.fft.irfft(spec * gain, n=self.fft_size).astype(np.float32)
